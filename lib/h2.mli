@@ -884,6 +884,8 @@ module Client_connection : sig
       custom [payload] (and offset into that payload) for the PING frame may
       also be provided. If not, a payload with all bytes set to zero will be
       used. Note that a PING frame's payload {b must} be 8 octets in length.
+      If the connection closes before the acknowledgement arrives, [f] is
+      called with [Error `EOF].
 
       In HTTP/2, the PING frame is a mechanism for measuring a minimal
       round-trip time from the sender, as well as determining whether an idle

@@ -1,3 +1,10 @@
+Unreleased
+--------------
+
+- h2 (client): call pending PING callbacks with `` Error `EOF `` when the
+  connection shuts down (`shutdown`, a connection error, or a GOAWAY frame
+  from the server), as on an unexpected EOF. They were never called
+
 0.13.0 2024-09-04
 --------------
 

@@ -99,10 +99,22 @@ let was_closed_or_implicitly_closed t stream_id =
   then Stream_identifier.(stream_id <= t.current_stream_id)
   else Stream_identifier.(stream_id <= t.max_pushed_stream_id)
 
+let fail_pending_pings t =
+  let rec loop () =
+    match Queue.take_opt t.pending_pings with
+    | Some callback ->
+      callback (Error `EOF);
+      loop ()
+    | None -> ()
+  in
+  loop ()
+
 let report_error =
   let shutdown_rw t =
     shutdown_reader t;
-    shutdown_writer t
+    shutdown_writer t;
+    (* No PING acknowledgement can be read anymore. *)
+    fail_pending_pings t
   in
   fun t e ->
     match e with
@@ -1471,14 +1483,7 @@ let unexpected_eof t =
           (`Malformed_response "unexpected eof")
           ProtocolError)
     t.streams;
-  let rec notify_pending_pings () =
-    match Queue.take_opt t.pending_pings with
-    | Some callback ->
-      callback (Error `EOF);
-      notify_pending_pings ()
-    | None -> ()
-  in
-  notify_pending_pings ();
+  fail_pending_pings t;
   report_connection_error t ~reason:"unexpected eof" ProtocolError
 
 let read_eof t bs ~off ~len =
