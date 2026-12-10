@@ -464,7 +464,9 @@ let flush_response_body (t : t) ~max_bytes =
           ~max_frame_size:t.max_frame_size
           ~max_bytes
           t.id
-      else if Body.Writer.is_closed response_body
+      else if
+        Body.Writer.is_closed response_body
+        && not (Body.Writer.has_pending_output response_body)
       then (
         (* no pending output and closed, we can finalize the message and close
            the stream *)

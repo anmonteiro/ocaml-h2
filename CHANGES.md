@@ -1,3 +1,11 @@
+Unreleased
+--------------
+
+- h2: don't end a request or response body early when it is closed with bytes
+  that the peer's flow-control window doesn't let through yet: END_STREAM now
+  waits for them
+  ([#278](https://github.com/anmonteiro/ocaml-h2/issues/278))
+
 0.13.0 2024-09-04
 --------------
 
