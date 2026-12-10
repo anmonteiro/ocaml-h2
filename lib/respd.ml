@@ -159,7 +159,9 @@ let flush_request_body (t : t) ~max_bytes =
         ~max_frame_size:t.max_frame_size
         ~max_bytes
         t.id
-    else if Body.Writer.is_closed request_body
+    else if
+      Body.Writer.is_closed request_body
+      && not (Body.Writer.has_pending_output request_body)
     then (
       (* closed and no pending output *)
       (* From RFC7540§6.9.1:

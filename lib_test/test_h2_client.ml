@@ -241,6 +241,65 @@ module Client_connection_tests = struct
     handle_preface ?settings t;
     t
 
+  (* The frames written next, as one line each: frame type, stream identifier,
+   * payload and END_STREAM flag. *)
+  let frame_summary frames =
+    List.map
+      (fun { Frame.frame_header; frame_payload } ->
+         let { Frame.frame_type; stream_id; flags; _ } = frame_header in
+         let payload =
+           match frame_payload with
+           | Frame.RSTStream e -> Format.asprintf " %a" Error_code.pp_hum e
+           | WindowUpdate n -> Printf.sprintf " +%ld" n
+           | Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+           | GoAway (last_stream_id, e, _) ->
+             Format.asprintf " last %ld %a" last_stream_id Error_code.pp_hum e
+           | _ -> ""
+         in
+         let end_stream =
+           match frame_type with
+           | (Data | Headers) when Flags.test_end_stream flags -> " END_STREAM"
+           | _ -> ""
+         in
+         Printf.sprintf
+           "%d on %ld%s%s"
+           (Frame.FrameType.serialize frame_type)
+           stream_id
+           payload
+           end_stream)
+      frames
+
+  let written_frames t =
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    frame_summary frames
+
+  let check_frames msg expected t =
+    Alcotest.(check (list string)) msg expected (written_frames t)
+
+  let data_frame ?(stream_id = 1l) ?(end_stream = false) s =
+    Printf.sprintf
+      "%d on %ld %S%s"
+      (Frame.FrameType.serialize Data)
+      stream_id
+      s
+      (if end_stream then " END_STREAM" else "")
+
+  let rst_stream_frame ?(stream_id = 1l) error_code =
+    Format.asprintf
+      "%d on %ld %a"
+      (Frame.FrameType.serialize RSTStream)
+      stream_id
+      Error_code.pp_hum
+      error_code
+
+  let window_update_frame ?(stream_id = 0l) n =
+    Printf.sprintf
+      "%d on %ld +%d"
+      (Frame.FrameType.serialize WindowUpdate)
+      stream_id
+      n
+
   let test_invalid_preface () =
     let error_handler_called = ref false in
     let error_handler error =
@@ -1303,6 +1362,41 @@ module Client_connection_tests = struct
             Frame.FrameType.serialize frame_type)
          frames)
 
+  (* A request body larger than the stream's flow-control window, closed right
+   * after it is written: END_STREAM waits for the rest of the body. *)
+  let test_flow_control_body_closed_with_bytes_pending () =
+    let t =
+      create_and_handle_preface ~settings:Settings.[ InitialWindowSize 5l ] ()
+    in
+    let request = Request.create ~scheme:"http" `POST "/" in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun _ _ -> ())
+    in
+    flush_request t;
+    Body.Writer.write_string request_body "helloworld";
+    Body.Writer.close request_body;
+    check_frames "The first 5 bytes, no END_STREAM" [ data_frame "hello" ] t;
+    writer_yielded t;
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = WindowUpdate
+            }
+        ; frame_payload = Frame.WindowUpdate 5l
+        }
+      ];
+    check_frames "The next 5 bytes" [ data_frame "world" ] t;
+    check_frames "END_STREAM" [ data_frame ~end_stream:true "" ] t;
+    writer_yielded t
+
   let test_dont_flush_headers_immediately () =
     let t =
       create_and_handle_preface ~settings:Settings.[ InitialWindowSize 5l ] ()
@@ -1635,6 +1729,9 @@ module Client_connection_tests = struct
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
+    ; ( "flow control -- request body closed with bytes pending"
+      , `Quick
+      , test_flow_control_body_closed_with_bytes_pending )
     ; ( "fragmented request body chunking"
       , `Quick
       , test_fragmented_request_body_chunking )

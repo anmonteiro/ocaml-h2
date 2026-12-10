@@ -1211,6 +1211,80 @@ module Server_connection_tests = struct
       | _ -> assert false)
     | _ -> assert false
 
+  (* A response body larger than the stream's flow-control window, closed
+   * right after it is written: END_STREAM must wait for the rest of the
+   * body. *)
+  let test_flow_control_body_closed_with_bytes_pending () =
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let request_handler reqd =
+      let response = Response.create `OK in
+      let response_body =
+        Reqd.respond_with_streaming
+          ~flush_headers_immediately:true
+          reqd
+          response
+      in
+      Body.Writer.write_string response_body "helloworld";
+      Body.Writer.close response_body
+    in
+    let t =
+      create_and_handle_preface
+        ~settings:Settings.[ InitialWindowSize 5l ]
+        ~error_handler
+        request_handler
+    in
+    read_request t request;
+    let next_frames () =
+      match next_write_operation t with
+      | `Write iovecs ->
+        let frames = parse_frames (Write_operation.iovecs_to_string iovecs) in
+        report_write_result t (`Ok (IOVec.lengthv iovecs));
+        List.map
+          (fun { Frame.frame_header; frame_payload } ->
+             let { Frame.frame_type; flags; _ } = frame_header in
+             Printf.sprintf
+               "%d%s%s"
+               (Frame.FrameType.serialize frame_type)
+               (match frame_payload with
+               | Frame.Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+               | _ -> "")
+               (if Flags.test_end_stream flags then " END_STREAM" else ""))
+          frames
+      | `Yield | `Close _ -> []
+    in
+    let data ?(end_stream = false) s =
+      Printf.sprintf
+        "%d %S%s"
+        (Frame.FrameType.serialize Data)
+        s
+        (if end_stream then " END_STREAM" else "")
+    in
+    Alcotest.(check (list string))
+      "The response headers and the first 5 bytes"
+      [ string_of_int (Frame.FrameType.serialize Headers); data "hello" ]
+      (next_frames ());
+    writer_yields t;
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = WindowUpdate
+            }
+        ; frame_payload = Frame.WindowUpdate 5l
+        }
+      ];
+    Alcotest.(check (list string))
+      "The next 5 bytes"
+      [ data "world" ]
+      (next_frames ());
+    Alcotest.(check (list string))
+      "END_STREAM"
+      [ data ~end_stream:true "" ]
+      (next_frames ());
+    writer_yields t
+
   let trailers_request_handler reqd =
     let response = Response.create `OK in
     (* Send the response for / *)
@@ -1401,6 +1475,9 @@ module Server_connection_tests = struct
     ; ( "flow control -- can send empty data frame"
       , `Quick
       , test_flow_control_can_send_empty_data_frame )
+    ; ( "flow control -- response body closed with bytes pending"
+      , `Quick
+      , test_flow_control_body_closed_with_bytes_pending )
     ; "trailers", `Quick, test_trailers
     ; "reset stream before all DATA frames were sent", `Quick, test_reset_stream
     ; ( "reset stream before all DATA frames were sent (streaming response)"
