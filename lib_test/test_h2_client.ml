@@ -241,6 +241,65 @@ module Client_connection_tests = struct
     handle_preface ?settings t;
     t
 
+  (* The frames written next, as one line each: frame type, stream identifier,
+   * payload and END_STREAM flag. *)
+  let frame_summary frames =
+    List.map
+      (fun { Frame.frame_header; frame_payload } ->
+         let { Frame.frame_type; stream_id; flags; _ } = frame_header in
+         let payload =
+           match frame_payload with
+           | Frame.RSTStream e -> Format.asprintf " %a" Error_code.pp_hum e
+           | WindowUpdate n -> Printf.sprintf " +%ld" n
+           | Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+           | GoAway (last_stream_id, e, _) ->
+             Format.asprintf " last %ld %a" last_stream_id Error_code.pp_hum e
+           | _ -> ""
+         in
+         let end_stream =
+           match frame_type with
+           | (Data | Headers) when Flags.test_end_stream flags -> " END_STREAM"
+           | _ -> ""
+         in
+         Printf.sprintf
+           "%d on %ld%s%s"
+           (Frame.FrameType.serialize frame_type)
+           stream_id
+           payload
+           end_stream)
+      frames
+
+  let written_frames t =
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    frame_summary frames
+
+  let check_frames msg expected t =
+    Alcotest.(check (list string)) msg expected (written_frames t)
+
+  let data_frame ?(stream_id = 1l) ?(end_stream = false) s =
+    Printf.sprintf
+      "%d on %ld %S%s"
+      (Frame.FrameType.serialize Data)
+      stream_id
+      s
+      (if end_stream then " END_STREAM" else "")
+
+  let rst_stream_frame ?(stream_id = 1l) error_code =
+    Format.asprintf
+      "%d on %ld %a"
+      (Frame.FrameType.serialize RSTStream)
+      stream_id
+      Error_code.pp_hum
+      error_code
+
+  let window_update_frame ?(stream_id = 0l) n =
+    Printf.sprintf
+      "%d on %ld +%d"
+      (Frame.FrameType.serialize WindowUpdate)
+      stream_id
+      n
+
   let test_invalid_preface () =
     let error_handler_called = ref false in
     let error_handler error =
@@ -1530,6 +1589,279 @@ module Client_connection_tests = struct
     Body.Writer.write_string request_body "hello";
     Body.Writer.close request_body
 
+  let connection_inflow t =
+    let (Scheduler.Connection { inflow; _ }) = t.streams in
+    inflow
+
+  let headers_frame ?(stream_id = 1l) ?(end_stream = false) ~end_header block =
+    let flags = Flags.default_flags in
+    let flags = if end_stream then Flags.set_end_stream flags else flags in
+    let flags = if end_header then Flags.set_end_header flags else flags in
+    { Frame.frame_header =
+        { payload_length = 0; stream_id; flags; frame_type = Headers }
+    ; frame_payload = Frame.Headers (Priority.default_priority, block)
+    }
+
+  let continuation_frame ?(stream_id = 1l) block =
+    { Frame.frame_header =
+        { payload_length = 0
+        ; stream_id
+        ; flags = Flags.(set_end_header default_flags)
+        ; frame_type = Continuation
+        }
+    ; frame_payload = Frame.Continuation block
+    }
+
+  (* Requests on streams 1 and 3. The client resets stream 1, as the server's
+   * response on it has no `:status`. Then the server's frames that were in
+   * flight for stream 1 arrive. *)
+  let with_stream_1_reset ?push_handler ?(cleanup = false) f =
+    let t = create_and_handle_preface ?push_handler () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let errors = ref [] in
+    let _body1 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> errors := e :: !errors)
+        ~response_handler:(fun _ _ -> Alcotest.fail "Unexpected response")
+    in
+    let responses = ref [] in
+    let _body3 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun response body ->
+          responses := (response, body) :: !responses)
+    in
+    Alcotest.(check int)
+      "HEADERS for both requests"
+      2
+      (List.length (written_frames t));
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_frames
+      t
+      [ headers_frame
+          ~end_header:true
+          (encode_headers hpack_encoder (Headers.of_list [ "x-no", "status" ]))
+      ];
+    Alcotest.(check bool)
+      "Stream 1's error handler is called"
+      true
+      (match !errors with [ `Malformed_response _ ] -> true | _ -> false);
+    check_frames
+      "RST_STREAM on stream 1"
+      [ rst_stream_frame Error_code.ProtocolError ]
+      t;
+    writer_yielded t;
+    if cleanup
+    then (
+      for _ = 1 to Stream.initial_ttl + 1 do
+        ready_to_read t
+      done;
+      Alcotest.(check bool)
+        "Stream 1 is no longer tracked"
+        true
+        (Scheduler.find t.streams 1l = None));
+    f t hpack_encoder;
+    (* The response on stream 3 uses entries of the dynamic table that the
+     * server added while encoding the frames for stream 1. *)
+    let response_headers = Headers.of_list [ "x-late", "header" ] in
+    read_response
+      t
+      hpack_encoder
+      ~stream_id:3l
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:response_headers `OK);
+    ready_to_read t;
+    match !responses with
+    | [ (response, _body) ] ->
+      Alcotest.(check (list (pair string string)))
+        "Stream 3's response headers are decoded right"
+        [ ":status", "200"; "x-late", "header" ]
+        (Headers.to_list response.Response.headers)
+    | _ -> Alcotest.fail "Expected a response on stream 3"
+
+  let test_late_frames_after_reset ~cleanup () =
+    with_stream_1_reset ~cleanup (fun t hpack_encoder ->
+      let inflow = connection_inflow t in
+      read_response_body t ~flags:Flags.default_flags "late";
+      ready_to_read t;
+      check_frames
+        "The bytes of the DATA frame go back to the connection's window"
+        [ window_update_frame 4 ]
+        t;
+      Alcotest.(check int32)
+        "The connection's window is what it was"
+        inflow
+        (connection_inflow t);
+      (* In this order: the encoder's dynamic table changes. *)
+      let block1 =
+        encode_headers hpack_encoder (Headers.of_list [ "x-late", "header" ])
+      in
+      let block2 =
+        encode_headers hpack_encoder (Headers.of_list [ "x-other", "header" ])
+      in
+      read_frames
+        t
+        [ headers_frame ~end_stream:true ~end_header:false block1
+        ; continuation_frame block2
+        ];
+      ready_to_read t;
+      writer_yielded t)
+
+  let test_headers_after_reset_by_server () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let errors = ref [] in
+    let _body1 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> errors := e :: !errors)
+        ~response_handler:(fun _ _ -> Alcotest.fail "Unexpected response")
+    in
+    let response = ref None in
+    let _body3 =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:default_error_handler
+        ~response_handler:(fun r _ -> response := Some r)
+    in
+    let _ = written_frames t in
+    read_frames
+      t
+      [ { Frame.frame_header =
+            { payload_length = 0
+            ; stream_id = 1l
+            ; flags = Flags.default_flags
+            ; frame_type = RSTStream
+            }
+        ; frame_payload = Frame.RSTStream Error_code.InternalError
+        }
+      ];
+    Alcotest.(check int)
+      "Stream 1's error handler is called"
+      1
+      (List.length !errors);
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_frames
+      t
+      [ headers_frame
+          ~end_header:true
+          (encode_headers
+             hpack_encoder
+             (Headers.of_list [ ":status", "200"; "x-late", "header" ]))
+      ];
+    ready_to_read t;
+    read_response
+      t
+      hpack_encoder
+      ~stream_id:3l
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:(Headers.of_list [ "x-late", "header" ]) `OK);
+    ready_to_read t;
+    Alcotest.(check (option (list (pair string string))))
+      "Stream 3's response headers are decoded right"
+      (Some [ ":status", "200"; "x-late", "header" ])
+      (Option.map (fun r -> Headers.to_list r.Response.headers) !response)
+
+  let test_push_promise_after_reset ~cleanup () =
+    let push_handler _ = Alcotest.fail "Unexpected push" in
+    with_stream_1_reset ~push_handler ~cleanup (fun t hpack_encoder ->
+      let request =
+        Request.create
+          ~scheme:"http"
+          `GET
+          "/pushed"
+          ~headers:
+            (Headers.of_list [ ":authority", "foo.com"; "x-late", "header" ])
+      in
+      let writer = Writer.create 4096 in
+      Writer.write_push_promise
+        writer
+        hpack_encoder
+        (Writer.make_frame_info ~flags:Flags.(set_end_header default_flags) 1l)
+        ~promised_id:2l
+        request;
+      let wire = Faraday.serialize_to_bigstring (Writer.faraday writer) in
+      let len = Bigstringaf.length wire in
+      Alcotest.(check int)
+        "Read the PUSH_PROMISE frame"
+        len
+        (read t wire ~off:0 ~len);
+      ready_to_read t;
+      check_frames
+        "The promised stream is reset"
+        [ rst_stream_frame ~stream_id:2l Error_code.Cancel ]
+        t;
+      read_response_body t ~stream_id:2l ~flags:Flags.default_flags "pushed";
+      ready_to_read t;
+      check_frames
+        "The bytes of a DATA frame on the promised stream go back to the \
+         connection's window"
+        [ window_update_frame 6 ]
+        t)
+
+  (* The response body is reset after some of it arrived: reading it gives
+   * the bytes back to the connection's window, not to the stream's. *)
+  let test_read_after_reset () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let errors = ref [] in
+    let response_body = ref None in
+    let _body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~error_handler:(fun e -> errors := e :: !errors)
+        ~response_handler:(fun _ body -> response_body := Some body)
+    in
+    flush_request t;
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create ~headers:(Headers.of_list [ "content-length", "4" ]) `OK);
+    read_response_body t ~flags:Flags.default_flags "ab";
+    read_response_body t ~flags:Flags.default_flags "cdefg";
+    Alcotest.(check bool)
+      "The error handler is called"
+      true
+      (match !errors with
+      | [ `Invalid_response_body_length _ ] -> true
+      | _ -> false);
+    check_frames
+      "RST_STREAM"
+      [ window_update_frame 5; rst_stream_frame Error_code.ProtocolError ]
+      t;
+    let data = Buffer.create 4
+    and eof = ref false in
+    let rec read () =
+      Body.Reader.schedule_read
+        (opt_exn !response_body)
+        ~on_eof:(fun () -> eof := true)
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string data (Bigstringaf.substring bs ~off ~len);
+          read ())
+    in
+    read ();
+    Alcotest.(check string) "The bytes received" "ab" (Buffer.contents data);
+    Alcotest.(check bool) "EOF" true !eof;
+    check_frames
+      "WINDOW_UPDATE on the connection only"
+      [ window_update_frame 2 ]
+      t;
+    writer_yielded t
+
   let test_schedule_read_with_data_available () =
     let t = create_and_handle_preface () in
     let request =
@@ -1645,6 +1977,22 @@ module Client_connection_tests = struct
     ; ( "dont fail if already handling error"
       , `Quick
       , test_request_body_rst_stream_no_double_error )
+    ; ( "late frames on a stream reset by the client"
+      , `Quick
+      , test_late_frames_after_reset ~cleanup:false )
+    ; ( "late frames on a stream reset by the client, no longer tracked"
+      , `Quick
+      , test_late_frames_after_reset ~cleanup:true )
+    ; ( "HEADERS on a stream reset by the server"
+      , `Quick
+      , test_headers_after_reset_by_server )
+    ; ( "PUSH_PROMISE on a stream reset by the client"
+      , `Quick
+      , test_push_promise_after_reset ~cleanup:false )
+    ; ( "PUSH_PROMISE on a stream reset by the client, no longer tracked"
+      , `Quick
+      , test_push_promise_after_reset ~cleanup:true )
+    ; "reading a response body after a reset", `Quick, test_read_after_reset
     ; ( "schedule read when data is already available"
       , `Quick
       , test_schedule_read_with_data_available )
