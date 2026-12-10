@@ -1,3 +1,10 @@
+Unreleased
+--------------
+
+- h2 (client): accept response trailers split over HEADERS and CONTINUATION
+  frames. The stream was closed after the HEADERS frame, and the CONTINUATION
+  frame caused a connection error
+
 0.13.0 2024-09-04
 --------------
 

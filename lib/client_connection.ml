@@ -417,7 +417,10 @@ let handle_headers_block
       then (
         Respd.deliver_trailer_headers respd headers;
         let response_body = Respd.response_body_exn respd in
-        Body.Reader.close response_body)
+        Body.Reader.close response_body;
+        (* The trailers end the response: the HEADERS frame that carries them
+         * has the END_STREAM flag set (see {!process_trailer_headers}). *)
+        Stream.finish_stream respd Finished)
       else
         (* From RFC7540§8.1.2.1:
          *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
@@ -549,8 +552,7 @@ let process_headers_frame t { Frame.frame_header; _ } headers_block =
         stream
         active_response
         frame_header
-        headers_block;
-      Stream.finish_stream descriptor Finished
+        headers_block
     | Closed { reason = ResetByThem _; _ } ->
       (* From RFC7540§5.1:
        *   closed: [...] An endpoint that receives any frame other than

@@ -241,6 +241,65 @@ module Client_connection_tests = struct
     handle_preface ?settings t;
     t
 
+  (* The frames written next, as one line each: frame type, stream identifier,
+   * payload and END_STREAM flag. *)
+  let frame_summary frames =
+    List.map
+      (fun { Frame.frame_header; frame_payload } ->
+         let { Frame.frame_type; stream_id; flags; _ } = frame_header in
+         let payload =
+           match frame_payload with
+           | Frame.RSTStream e -> Format.asprintf " %a" Error_code.pp_hum e
+           | WindowUpdate n -> Printf.sprintf " +%ld" n
+           | Data bs -> Printf.sprintf " %S" (bs_to_string bs)
+           | GoAway (last_stream_id, e, _) ->
+             Format.asprintf " last %ld %a" last_stream_id Error_code.pp_hum e
+           | _ -> ""
+         in
+         let end_stream =
+           match frame_type with
+           | (Data | Headers) when Flags.test_end_stream flags -> " END_STREAM"
+           | _ -> ""
+         in
+         Printf.sprintf
+           "%d on %ld%s%s"
+           (Frame.FrameType.serialize frame_type)
+           stream_id
+           payload
+           end_stream)
+      frames
+
+  let written_frames t =
+    let frames, lenv = flush_pending_writes t in
+    report_write_result t (`Ok lenv);
+    frame_summary frames
+
+  let check_frames msg expected t =
+    Alcotest.(check (list string)) msg expected (written_frames t)
+
+  let data_frame ?(stream_id = 1l) ?(end_stream = false) s =
+    Printf.sprintf
+      "%d on %ld %S%s"
+      (Frame.FrameType.serialize Data)
+      stream_id
+      s
+      (if end_stream then " END_STREAM" else "")
+
+  let rst_stream_frame ?(stream_id = 1l) error_code =
+    Format.asprintf
+      "%d on %ld %a"
+      (Frame.FrameType.serialize RSTStream)
+      stream_id
+      Error_code.pp_hum
+      error_code
+
+  let window_update_frame ?(stream_id = 0l) n =
+    Printf.sprintf
+      "%d on %ld +%d"
+      (Frame.FrameType.serialize WindowUpdate)
+      stream_id
+      n
+
   let test_invalid_preface () =
     let error_handler_called = ref false in
     let error_handler error =
@@ -488,6 +547,89 @@ module Client_connection_tests = struct
       true
       Frame.FrameType.(
         serialize frame.frame_header.frame_type = serialize GoAway)
+
+  (* Trailers in a HEADERS frame followed by a CONTINUATION frame. *)
+  let test_trailers_continuation_frame () =
+    let t = create_and_handle_preface () in
+    let request = Request.create ~scheme:"http" `GET "/" in
+    let trailers = ref None in
+    let data = Buffer.create 16
+    and eof = ref false in
+    let response_handler _response response_body =
+      let rec read () =
+        Body.Reader.schedule_read
+          response_body
+          ~on_eof:(fun () -> eof := true)
+          ~on_read:(fun bs ~off ~len ->
+            Buffer.add_string data (Bigstringaf.substring bs ~off ~len);
+            read ())
+      in
+      read ()
+    in
+    let request_body =
+      Client_connection.request
+        t
+        request
+        ~flush_headers_immediately:true
+        ~trailers_handler:(fun headers -> trailers := Some headers)
+        ~error_handler:default_error_handler
+        ~response_handler
+    in
+    Body.Writer.close request_body;
+    let _ = written_frames t in
+    let stream = opt_exn (Scheduler.find t.streams 1l) in
+    let hpack_encoder = Hpack.Encoder.create 4096 in
+    read_response
+      t
+      hpack_encoder
+      ~flags:Flags.(default_flags |> set_end_header)
+      (Response.create `OK);
+    read_response_body t ~flags:Flags.default_flags "body";
+    let trailers_frame =
+      { Frame.frame_header =
+          { payload_length = 0
+          ; stream_id = 1l
+          ; flags = Flags.(default_flags |> set_end_stream)
+          ; frame_type = Headers
+          }
+      ; frame_payload =
+          Frame.Headers
+            ( Priority.default_priority
+            , encode_headers
+                hpack_encoder
+                Headers.(of_list [ "grpc-status", "0" ]) )
+      }
+    in
+    let continuation =
+      { Frame.frame_header =
+          { trailers_frame.frame_header with
+            flags = Flags.(default_flags |> set_end_header)
+          ; frame_type = Continuation
+          }
+      ; frame_payload =
+          Frame.Continuation
+            (encode_headers
+               hpack_encoder
+               Headers.(of_list [ "grpc-message", "fine" ]))
+      }
+    in
+    read_frames t [ trailers_frame ];
+    Alcotest.(check bool) "No trailers yet" true (!trailers = None);
+    Alcotest.(check bool) "The response body has not ended" false !eof;
+    read_frames t [ continuation ];
+    ready_to_read t;
+    Alcotest.(check (option (list (pair string string))))
+      "The trailers"
+      (Some [ "grpc-status", "0"; "grpc-message", "fine" ])
+      (Option.map Headers.to_list !trailers);
+    Alcotest.(check string) "The response body" "body" (Buffer.contents data);
+    Alcotest.(check bool) "The response body has ended" true !eof;
+    Alcotest.(check bool)
+      "The stream is closed"
+      true
+      (match stream.Stream.state with
+      | Closed { reason = Finished; _ } -> true
+      | _ -> false)
 
   let test_push_handler_success () =
     let push_handler_called = ref false in
@@ -1604,6 +1746,9 @@ module Client_connection_tests = struct
     ; ( "continuation frame on another stream"
       , `Quick
       , test_continuation_frame_other_stream )
+    ; ( "trailers in a HEADERS and a CONTINUATION frame"
+      , `Quick
+      , test_trailers_continuation_frame )
     ; "push handler successful response", `Quick, test_push_handler_success
     ; "push handler cancels push", `Quick, test_push_handler_cancel
     ; "ping", `Quick, test_ping
